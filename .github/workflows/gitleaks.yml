@@ -7,13 +7,18 @@ on:
     branches: ["master"]
   workflow_dispatch:
 
+# No paths-ignore exclusions: Markdown and docs changes are scanned too.
+# Trusted same-repo runs fail closed on gitleaks/gitleaks-action with GITLEAKS_LICENSE
+# (no silent runtime fallback that could mask real findings or unknown scanner errors).
+# Untrusted fork PRs (where org secrets are withheld) run pinned SHA256-verified gitleaks
+# CLI over exact PR_BASE..PR_HEAD and fail closed if either commit cannot be resolved.
 permissions:
   contents: read
   pull-requests: read
 
 concurrency:
   group: gitleaks-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   GITLEAKS_VERSION: 8.30.1
@@ -41,14 +46,12 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          if [ -z "$PR_BASE" ] || [ -z "$PR_HEAD" ] || ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null || ! git cat-file -e "${PR_HEAD}^{commit}" 2>/dev/null; then
+            echo "::error::Cannot resolve pull_request base/head commits for Gitleaks scan (base=${PR_BASE:-empty}, head=${PR_HEAD:-empty}); failing closed." >&2
+            exit 1
+          fi
           url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/gitleaks.tgz" "$url"
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
-          if [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ] && git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null && git cat-file -e "${PR_HEAD}^{commit}" 2>/dev/null; then
-            "$RUNNER_TEMP/gitleaks" git --no-banner --redact --log-opts="${PR_BASE}..${PR_HEAD}" .
-          elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-            "$RUNNER_TEMP/gitleaks" git --no-banner --redact --log-opts="HEAD^1..HEAD" .
-          else
-            "$RUNNER_TEMP/gitleaks" git --no-banner --redact --log-opts="HEAD" .
-          fi
+          "$RUNNER_TEMP/gitleaks" git --no-banner --redact --log-opts="${PR_BASE}..${PR_HEAD}" .
